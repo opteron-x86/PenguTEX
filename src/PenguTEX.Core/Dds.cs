@@ -26,6 +26,8 @@ public sealed record DdsInfo(int Width, int Height, int MipCount, int BlockBytes
     public long RemovedBytes(int drop) => Enumerable.Range(0, drop).Sum(MipBytes);
     /// <summary>Payload of the levels from <paramref name="drop"/> to the end of the chain.</summary>
     public long PayloadBytesFrom(int drop) => Enumerable.Range(drop, MipCount - drop).Sum(MipBytes);
+    /// <summary>Whether the level <paramref name="drop"/> steps down can be the top level of a block-compressed texture.</summary>
+    public bool BlockAlignedAt(int drop) => Dds.BlockAligned(Math.Max(1, Width >> drop), Math.Max(1, Height >> drop));
     public int DropFor(int maximum)
     {
         int drop = 0;
@@ -58,6 +60,10 @@ public static class Dds
         ResizeHeader(header, format, width, height, mips);
         return header;
     }
+
+    /// <summary>Direct3D creates a block-compressed texture only when its top level's width and height are multiples of 4,
+    /// so the game cannot load one of any other size.</summary>
+    public static bool BlockAligned(int width, int height) => width % 4 == 0 && height % 4 == 0;
 
     /// <summary>Levels in a complete chain down to 1×1 for a top level of this size.</summary>
     public static int FullMipCount(int width, int height) => 1 + (int)Math.Log2(Math.Max(width, height));
