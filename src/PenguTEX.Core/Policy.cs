@@ -178,7 +178,7 @@ public static class Planner
                     && (long)info.Width * info.Height <= Policy.MaximumRebuildPixels ? Policy.CompressionTarget(info) : null;
                 if (policy.EncodeFaceTints && !higherPriority && protectionKind == ProtectionKind.Characters && protection is not null
                     && asset.Path.Contains("/facegendata/facetint/", StringComparison.OrdinalIgnoreCase)
-                    && (long)info.Width * info.Height <= Policy.MaximumRebuildPixels && Policy.CompressionTarget(info) is { } tint)
+                    && (long)info.Width * info.Height <= Policy.MaximumRebuildPixels && info.BlockAlignedAt(0) && Policy.CompressionTarget(info) is { } tint)
                     return Encoded(info, 0, tint, $"Face tint: compress uncompressed {info.Format} to {tint} at full size; character protection keeps its dimensions.", null);
                 MaterialHint? hint = null;
                 int fullSourceMips = Dds.FullMipCount(info.Width, info.Height);
@@ -194,6 +194,14 @@ public static class Planner
                 int drop = info.DropFor(maximum);
                 if (policy.FitReference && reference?.Info is { } previous)
                     while (drop < info.MipCount - 1 && !ReferenceComparison.Fits(info, drop, false, previous)) drop++;
+                // A retained block-compressed level becomes the top level, which must be a multiple of 4 in both dimensions:
+                // keep the smallest level that is, even when it is above the cap. An unaligned source keeps its own size.
+                string? alignment = null;
+                if (info.IsBlockCompressed && drop > 0 && !info.BlockAlignedAt(drop))
+                {
+                    int wanted = drop; while (drop > 0 && !info.BlockAlignedAt(drop)) drop--;
+                    alignment = Unaligned(info, wanted, drop);
+                }
                 int width = Math.Max(1, info.Width >> drop), height = Math.Max(1, info.Height >> drop);
                 Decision decision; string reason;
                 if (higherPriority) { decision = Decision.Keep; reason = "Source is above the selected output priority and will remain unchanged."; drop = 0; }
@@ -214,17 +222,29 @@ public static class Planner
                         while (Math.Max(Math.Max(1, info.Width >> drop), Math.Max(1, info.Height >> drop)) > maximum) drop++;
                         if (policy.FitReference && reference?.Info is { } previousRebuild)
                             while (Math.Max(info.Width >> drop, info.Height >> drop) > 1 && !ReferenceComparison.Fits(info, drop, true, previousRebuild)) drop++;
+                        string note = "";
+                        if (encodeTo is not null && !info.BlockAlignedAt(drop))
+                        {
+                            note = $" {Math.Max(1, info.Width >> drop)}×{Math.Max(1, info.Height >> drop)} is not a multiple of 4, so it stays uncompressed; the game cannot load a block-compressed texture of that size.";
+                            encodeTo = null;
+                        }
+                        else if (encodeTo is null && info.IsBlockCompressed && drop > 0 && !info.BlockAlignedAt(drop))
+                        {
+                            int wanted = drop; while (drop > 0 && !info.BlockAlignedAt(drop)) drop--;
+                            note = " " + Unaligned(info, wanted, drop);
+                        }
                         width = Math.Max(1, info.Width >> drop); height = Math.Max(1, info.Height >> drop);
                         var target = (encodeTo is null ? info : Dds.Encoded(info, encodeTo)) with { Width = width, Height = height, MipCount = Dds.FullMipCount(width, height) };
                         string format = encodeTo is null ? $"original {info.Format} format retained." : $"{info.Format} encoded to {encodeTo}.";
                         return new(asset.Path, asset.Origin, asset.Container, category, Decision.Rebuild,
-                            complete ? $"Complete original mip chain; retain available levels {(encodeTo is null ? "byte-for-byte" : "without filtering")} and generate missing levels with {rebuild.Semantic}; {format}"
-                                : $"Explicit CPU rebuild from the top mip; {rebuild.Semantic}; {format}", info, drop, width, height,
+                            (complete ? $"Complete original mip chain; retain available levels {(encodeTo is null ? "byte-for-byte" : "without filtering")} and generate missing levels with {rebuild.Semantic}; {format}"
+                                : $"Explicit CPU rebuild from the top mip; {rebuild.Semantic}; {format}") + note, info, drop, width, height,
                             Enumerable.Range(0, target.MipCount).Sum(target.MipBytes)) { Semantic = rebuild.Semantic, PreserveExistingMips = complete, AlphaCutoff = rebuild.AlphaCutoff, Material = hint, OutputFormat = encodeTo };
                     }
                 }
                 else if (policy.FitReference && reference?.Info is { } previousCopy && !ReferenceComparison.Fits(info, drop, false, previousCopy))
                 { decision = Decision.Keep; reason = "No existing mip fits the reference dimensions, payload and mip coverage; an explicit rebuild from the original is needed."; drop = 0; }
+                else if (alignment is not null) { decision = drop > 0 ? Decision.Reduce : Decision.Keep; reason = alignment; }
                 else if (Math.Max(width, height) > maximum) { decision = Decision.Keep; reason = "No existing mip reaches the selected maximum; use explicit mip rebuilding when available."; drop = 0; }
                 else if (drop > 0) { decision = Decision.Reduce; reason = $"Retain existing mip {drop} and its smaller levels; {category.ToLowerInvariant()} cap {maximum}." + (policy.FitReference && reference?.Info is not null ? " Also fits reference dimensions and payload without changing format." : ""); }
                 else { decision = Decision.Keep; reason = "Already within the selected maximum."; }
@@ -236,11 +256,17 @@ public static class Planner
                     reason = (info.RecordLayout is null ? $"Recovered source mip count {declared} → {info.MipCount} from the exact full-chain payload length. "
                         : $"Recovered {info.MipCount} original mips from validated {info.RecordLayout}; every descriptor and footer checked. ") + reason;
                 }
-                if (encodeTo is not null && decision is Decision.Keep or Decision.Reduce)
+                if (encodeTo is not null && decision is Decision.Keep or Decision.Reduce && !info.BlockAlignedAt(drop))
+                    reason += $" Not compressed: {Math.Max(1, info.Width >> drop)}×{Math.Max(1, info.Height >> drop)} is not a multiple of 4, and the game cannot load a block-compressed texture of that size.";
+                else if (encodeTo is not null && decision is Decision.Keep or Decision.Reduce)
                     return Encoded(info, drop, encodeTo, $"Compress uncompressed {info.Format} to {encodeTo}; existing levels are encoded without filtering. " + reason,
                         hint ?? catalog.Materials?.Textures.GetValueOrDefault(asset.Path));
                 return new(asset.Path, asset.Origin, asset.Container, category, decision, reason, info, drop,
                     Math.Max(1, info.Width >> drop), Math.Max(1, info.Height >> drop), info.PayloadBytes - info.RemovedBytes(drop)) { Material = hint };
+
+                static string Unaligned(DdsInfo source, int wanted, int kept) =>
+                    $"Mip {wanted} is {Math.Max(1, source.Width >> wanted)}×{Math.Max(1, source.Height >> wanted)}, not a multiple of 4, and the game cannot load a block-compressed texture of that size; "
+                    + (kept > 0 ? $"retain mip {kept} ({Math.Max(1, source.Width >> kept)}×{Math.Max(1, source.Height >> kept)}) and its smaller levels instead." : "no smaller level qualifies, so the original size is kept.");
 
                 PlanItem Encoded(DdsInfo source, int dropped, string format, string why, MaterialHint? material)
                 {

@@ -6,6 +6,8 @@ its Nexus Mods changelog. Releases before 0.1.0-alpha.11 are described on the
 
 ## [Unreleased]
 
+- Fixed block-compressed outputs the game cannot load. A block-compressed texture needs a top level whose width and height are multiples of 4. Uncompressed textures of other sizes are no longer compressed. Block-compressed textures now keep the smallest mip that meets that rule, even when it is above the size cap.
+
 ## [0.1.0-alpha.14] - 2026-11-18
 
 Build your output again: uncompressed textures are now compressed.
